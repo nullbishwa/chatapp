@@ -1,81 +1,115 @@
-import express from "express";
-import cors from "cors";
-import dotenv from "dotenv";
-import { MongoClient } from "mongodb";
-
-// Load local .env (optional)
-dotenv.config();
+const express = require("express");
+const http = require("http");
+const WebSocket = require("ws");
+const cors = require("cors");
+const { MongoClient, ObjectId } = require("mongodb");
 
 const app = express();
 app.use(cors());
 app.use(express.json());
 
-// Use Render's dynamic PORT
-const PORT = process.env.PORT || 10000;
+const PORT = process.env.PORT || 3000;
 
 // MongoDB connection
-const MONGO_URI = process.env.MONGO_URI;
-if (!MONGO_URI) {
-  console.error("❌ MONGO_URI not set in environment variables");
-  process.exit(1);
+const mongoUri = process.env.MONGO_URI;
+const client = new MongoClient(mongoUri);
+let messagesCollection;
+
+async function initMongo() {
+    await client.connect();
+    const db = client.db("chatapp");
+    messagesCollection = db.collection("messages");
+    console.log("MongoDB connected");
 }
+initMongo().catch(console.error);
 
-// Connect to MongoDB Atlas
-const client = new MongoClient(MONGO_URI);
-await client.connect();
-console.log("✅ Connected to MongoDB");
+// HTTP server
+const server = http.createServer(app);
 
-const db = client.db("chatApp");
-const messages = db.collection("tempMessages");
+// WebSocket server for signaling
+const wss = new WebSocket.Server({ server });
 
-// TTL index: auto-delete messages after 24 hours
-await messages.createIndex({ createdAt: 1 }, { expireAfterSeconds: 86400 });
+// Connected clients: username -> ws
+const clients = {};
 
-// Health check
-app.get("/", (req, res) => {
-  res.send("💬 P2P Chat Backend is running successfully!");
-});
+wss.on("connection", (ws) => {
+    console.log("New WebSocket connection");
 
-// Store message when recipient is offline
-app.post("/storeMessage", async (req, res) => {
-  try {
-    const { from, to, payload } = req.body;
-    if (!from || !to || !payload)
-      return res.status(400).send("Missing required fields");
+    ws.on("message", async (message) => {
+        try {
+            const data = JSON.parse(message);
 
-    await messages.insertOne({
-      from,
-      to,
-      payload,
-      delivered: false,
-      createdAt: new Date(),
+            switch (data.type) {
+                case "login":
+                    // Save client connection
+                    clients[data.username] = ws;
+                    ws.username = data.username;
+                    ws.send(JSON.stringify({ type: "login", success: true }));
+                    console.log(`User logged in: ${data.username}`);
+                    break;
+
+                case "offer":
+                case "answer":
+                case "candidate":
+                    // Forward to target peer
+                    const target = clients[data.target];
+                    if (target) {
+                        target.send(JSON.stringify(data));
+                        console.log(`Forwarded ${data.type} from ${ws.username} to ${data.target}`);
+                    }
+                    break;
+
+                case "leave":
+                    delete clients[ws.username];
+                    console.log(`User left: ${ws.username}`);
+                    break;
+
+                default:
+                    console.log("Unknown message type:", data.type);
+            }
+        } catch (err) {
+            console.error("Error parsing message:", err);
+        }
     });
 
-    res.status(200).send("Message stored temporarily");
-  } catch (error) {
-    console.error("❌ Error storing message:", error);
-    res.status(500).send("Internal server error");
-  }
+    ws.on("close", () => {
+        if (ws.username && clients[ws.username]) {
+            delete clients[ws.username];
+            console.log(`Connection closed: ${ws.username}`);
+        }
+    });
 });
 
-// Fetch undelivered messages and delete after delivery
-app.get("/fetchMessages", async (req, res) => {
-  try {
-    const { userId } = req.query;
-    if (!userId) return res.status(400).send("Missing userId");
+// -------------------- MongoDB REST Endpoints --------------------
 
-    const userMessages = await messages.find({ to: userId }).toArray();
-
-    if (userMessages.length > 0) {
-      await messages.deleteMany({ to: userId });
+// Store message temporarily
+app.post("/storeMessage", async (req, res) => {
+    try {
+        const { from, to, payload, createdAt } = req.body;
+        await messagesCollection.insertOne({ from, to, payload, createdAt });
+        res.json({ success: true });
+    } catch (err) {
+        console.error(err);
+        res.status(500).json({ success: false, error: err.message });
     }
-
-    res.json(userMessages);
-  } catch (error) {
-    console.error("❌ Error fetching messages:", error);
-    res.status(500).send("Internal server error");
-  }
 });
 
-// Start server
-app.listen(PORT, () => console.log(`🚀 Server running on port ${PORT}`));
+// Fetch pending messages for a user and delete after retrieval
+app.get("/fetchMessages", async (req, res) => {
+    try {
+        const userId = req.query.userId;
+        if (!userId) return res.json([]);
+
+        const messages = await messagesCollection.find({ to: userId }).toArray();
+        await messagesCollection.deleteMany({ to: userId });
+        res.json(messages);
+    } catch (err) {
+        console.error(err);
+        res.status(500).json([]);
+    }
+});
+
+// -------------------- Start Server --------------------
+server.listen(PORT, () => {
+    console.log(`Server running on port ${PORT}`);
+});
